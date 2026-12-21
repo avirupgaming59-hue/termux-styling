@@ -64,7 +64,8 @@ install APKs whose SHA-256 checksum you verify from a trusted build source.
   Presentation Forms.
 - **Nerd Fonts updates:** Maintainers can run `NERD_FONTS_TAG=v3.4.0 ./setup-nerd-fonts.sh`
   (defaults to `v3.4.0`) to refresh patched font assets with TLS and SFNT
-  header verification.
+  header verification. The Source Code Pro Mono asset is fetched from the
+  family directory root for Nerd Fonts v3.4.0.
 - **Features belonging in `termux-app`:** Background images, transparency/blur,
   Material You dynamic terminal palettes, automatic system light/dark switching,
   and shell CLI (`termux-style`) integration require core `termux-app` support
