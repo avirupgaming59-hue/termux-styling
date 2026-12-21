@@ -63,11 +63,16 @@ object ThemeValidator {
             return ValidationResult.Invalid("Theme file is not valid UTF-8")
         }
 
+        if (AssetPathValidator.containsFormatOrBidiChar(text)) {
+            return ValidationResult.Invalid("Theme file contains disallowed formatting or bidi characters")
+        }
+
         val lines = text.lineSequence().take(MAX_LINES + 1).toList()
         if (lines.size > MAX_LINES) {
             return ValidationResult.Invalid("Theme file exceeds maximum line count")
         }
 
+        val seenKeys = HashSet<String>()
         var entryCount = 0
         for ((index, rawLine) in lines.withIndex()) {
             val lineNumber = index + 1
@@ -101,6 +106,9 @@ object ThemeValidator {
 
             if (!VALID_KEY_REGEX.matches(key)) {
                 return ValidationResult.Invalid("Line $lineNumber contains an unexpected theme key")
+            }
+            if (!seenKeys.add(key)) {
+                return ValidationResult.Invalid("Line $lineNumber contains a duplicate theme key")
             }
             if (!VALID_COLOR_REGEX.matches(value)) {
                 return ValidationResult.Invalid("Line $lineNumber contains an invalid color value")

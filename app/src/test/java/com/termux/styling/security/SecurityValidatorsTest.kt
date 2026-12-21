@@ -2,7 +2,6 @@ package com.termux.styling.security
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -31,18 +30,35 @@ class SecurityValidatorsTest {
     }
 
     @Test
-    fun `asset filename rejects path traversal, wrong extension, null byte, and non-allowlisted names`() {
+    fun `asset filename rejects traversal, bidi overrides, wrong ext, null byte, and non-allowlisted names`() {
         val allowlist = setOf("dracula.properties")
         assertFalse(AssetPathValidator.isValidAssetFileName("../dracula.properties", ".properties", allowlist))
         assertFalse(AssetPathValidator.isValidAssetFileName("sub/dracula.properties", ".properties", allowlist))
         assertFalse(AssetPathValidator.isValidAssetFileName("..\\dracula.properties", ".properties", allowlist))
         assertFalse(AssetPathValidator.isValidAssetFileName(".hidden.properties", ".properties", null))
         assertFalse(AssetPathValidator.isValidAssetFileName("dracula.properties\u0000.txt", ".properties", null))
+        assertFalse(AssetPathValidator.isValidAssetFileName("drac\u202Eula.properties", ".properties", null))
         assertFalse(AssetPathValidator.isValidAssetFileName("dracula.ttf", ".properties", null))
         assertFalse(AssetPathValidator.isValidAssetFileName("evil.properties", ".properties", allowlist))
         assertFalse(AssetPathValidator.isValidAssetFileName("a".repeat(200) + ".properties", ".properties", null))
         assertFalse(AssetPathValidator.isValidAssetFileName("", ".properties", null))
         assertFalse(AssetPathValidator.isValidAssetFileName(null, ".properties", null))
+    }
+
+    @Test
+    fun `https url sanitizer permits only clean https domain urls`() {
+        assertTrue(AssetPathValidator.isSafeHttpsUrl("https://github.com/termux/termux-styling"))
+        assertTrue(AssetPathValidator.isSafeHttpsUrl("https://scripts.sil.org/OFL"))
+
+        assertFalse(AssetPathValidator.isSafeHttpsUrl("http://scripts.sil.org/OFL"))
+        assertFalse(AssetPathValidator.isSafeHttpsUrl("javascript:alert(1)"))
+        assertFalse(AssetPathValidator.isSafeHttpsUrl("file:///etc/passwd"))
+        assertFalse(AssetPathValidator.isSafeHttpsUrl("intent://evil.example"))
+        assertFalse(AssetPathValidator.isSafeHttpsUrl("https://127.0.0.1/test"))
+        assertFalse(AssetPathValidator.isSafeHttpsUrl("https://user:pass@example.com/"))
+        assertFalse(AssetPathValidator.isSafeHttpsUrl("https://ex\u202Eample.com/"))
+        assertFalse(AssetPathValidator.isSafeHttpsUrl(""))
+        assertFalse(AssetPathValidator.isSafeHttpsUrl(null))
     }
 
     @Test
@@ -63,24 +79,29 @@ class SecurityValidatorsTest {
         assertEquals("colors.properties", safe.destinationFile.name)
         assertEquals(".termux", safe.termuxDir.name)
 
-        val bad = AssetPathValidator.resolveSafeDestination(filesDir, "../.bashrc")
-        assertTrue(bad is AssetPathValidator.DestinationResult.Unsafe)
-
-        val arbitrary = AssetPathValidator.resolveSafeDestination(filesDir, "termux.properties")
-        assertTrue(arbitrary is AssetPathValidator.DestinationResult.Unsafe)
+        assertTrue(AssetPathValidator.resolveSafeDestination(filesDir, "../.bashrc") is AssetPathValidator.DestinationResult.Unsafe)
+        assertTrue(AssetPathValidator.resolveSafeDestination(filesDir, "termux.properties") is AssetPathValidator.DestinationResult.Unsafe)
     }
 
     @Test
-    fun `destination resolution blocks symlink escape outside termux directory`() {
+    fun `destination resolution blocks symlink escape and AtomicFile companion symlinks`() {
         val filesDir = tempFolder.newFolder("files")
         val termuxDir = File(filesDir, "home/.termux").apply { mkdirs() }
         val targetFile = File(tempFolder.root, "sensitive.txt").apply { writeText("original") }
+
+        // Target symlink escape
         val link = File(termuxDir, "colors.properties").toPath()
         Files.createSymbolicLink(link, targetFile.toPath())
-
-        val result = AssetPathValidator.resolveSafeDestination(filesDir, "colors.properties")
-        assertTrue(result is AssetPathValidator.DestinationResult.Unsafe)
+        assertTrue(AssetPathValidator.resolveSafeDestination(filesDir, "colors.properties") is AssetPathValidator.DestinationResult.Unsafe)
         assertEquals("original", targetFile.readText())
+        Files.delete(link)
+
+        // AtomicFile .new symlink attack (even inside same directory)
+        val sibling = File(termuxDir, "termux.properties").apply { writeText("keep") }
+        val newLink = File(termuxDir, "colors.properties.new").toPath()
+        Files.createSymbolicLink(newLink, sibling.toPath())
+        assertTrue(AssetPathValidator.resolveSafeDestination(filesDir, "colors.properties") is AssetPathValidator.DestinationResult.Unsafe)
+        assertEquals("keep", sibling.readText())
     }
 
     @Test
@@ -90,23 +111,16 @@ class SecurityValidatorsTest {
         val outsideDir = tempFolder.newFolder("outside")
         Files.createSymbolicLink(File(homeDir, ".termux").toPath(), outsideDir.toPath())
 
-        val result = AssetPathValidator.resolveSafeDestination(filesDir, "font.ttf")
-        assertTrue(result is AssetPathValidator.DestinationResult.Unsafe)
+        assertTrue(AssetPathValidator.resolveSafeDestination(filesDir, "font.ttf") is AssetPathValidator.DestinationResult.Unsafe)
     }
 
     @Test
-    fun `bounded utf8 reader enforces limit, rejects null bytes and invalid utf8`() {
-        val ok = AssetPathValidator.readBoundedUtf8(ByteArrayInputStream("License text".toByteArray()), 64)
-        assertEquals("License text", ok)
-
-        val tooBig = AssetPathValidator.readBoundedUtf8(ByteArrayInputStream("x".repeat(65).toByteArray()), 64)
-        assertNull(tooBig)
-
-        val hasNull = AssetPathValidator.readBoundedUtf8(ByteArrayInputStream(byteArrayOf(65, 0, 66)), 64)
-        assertNull(hasNull)
-
-        val badUtf8 = AssetPathValidator.readBoundedUtf8(ByteArrayInputStream(byteArrayOf(0xFF.toByte(), 0xFE.toByte())), 64)
-        assertNull(badUtf8)
+    fun `bounded utf8 reader enforces limit and rejects null, invalid utf8, and bidi chars`() {
+        assertEquals("License text", AssetPathValidator.readBoundedUtf8(ByteArrayInputStream("License text".toByteArray()), 64))
+        assertNull(AssetPathValidator.readBoundedUtf8(ByteArrayInputStream("x".repeat(65).toByteArray()), 64))
+        assertNull(AssetPathValidator.readBoundedUtf8(ByteArrayInputStream(byteArrayOf(65, 0, 66)), 64))
+        assertNull(AssetPathValidator.readBoundedUtf8(ByteArrayInputStream(byteArrayOf(0xFF.toByte(), 0xFE.toByte())), 64))
+        assertNull(AssetPathValidator.readBoundedUtf8(ByteArrayInputStream("hello\u202Eworld".toByteArray(StandardCharsets.UTF_8)), 64))
     }
 
     // --- ThemeValidator tests ---
@@ -129,11 +143,13 @@ class SecurityValidatorsTest {
     }
 
     @Test
-    fun `theme validator rejects malformed, oversized, and dangerous theme payloads`() {
+    fun `theme validator rejects malformed, duplicate, bidi, oversized, and dangerous payloads`() {
         assertTrue(ThemeValidator.validateBytes(ByteArray(0)) is ThemeValidator.ValidationResult.Invalid)
         assertTrue(ThemeValidator.validateBytes("# comment only\n".toByteArray()) is ThemeValidator.ValidationResult.Invalid)
         assertTrue(ThemeValidator.validateBytes("evil_key=#ffffff\n".toByteArray()) is ThemeValidator.ValidationResult.Invalid)
         assertTrue(ThemeValidator.validateBytes("color256=#ffffff\n".toByteArray()) is ThemeValidator.ValidationResult.Invalid)
+        assertTrue(ThemeValidator.validateBytes("foreground=#ffffff\nforeground=#000000\n".toByteArray()) is ThemeValidator.ValidationResult.Invalid)
+        assertTrue(ThemeValidator.validateBytes("foreground=#fff\u202E\n".toByteArray(StandardCharsets.UTF_8)) is ThemeValidator.ValidationResult.Invalid)
         assertTrue(ThemeValidator.validateBytes("foreground=notacolor\n".toByteArray()) is ThemeValidator.ValidationResult.Invalid)
         assertTrue(ThemeValidator.validateBytes("foreground=#12345\n".toByteArray()) is ThemeValidator.ValidationResult.Invalid)
         assertTrue(ThemeValidator.validateBytes("foreground #ffffff\n".toByteArray()) is ThemeValidator.ValidationResult.Invalid)
@@ -149,7 +165,7 @@ class SecurityValidatorsTest {
     }
 
     @Test
-    fun `all bundled color assets pass theme validator`() {
+    fun `all bundled color assets pass strict theme validator`() {
         val colorsDir = File("src/main/assets/colors")
         assertTrue("Expected colors assets dir at ${colorsDir.absolutePath}", colorsDir.isDirectory)
         val files = colorsDir.listFiles { f -> f.isFile && f.name.endsWith(".properties") }.orEmpty()
@@ -168,76 +184,97 @@ class SecurityValidatorsTest {
     // --- FontValidator tests ---
 
     @Test
-    fun `font validator accepts synthetic valid sfnt and rejects malformed fonts`() {
-        val valid = buildSyntheticFont(magic = byteArrayOf(0x00, 0x01, 0x00, 0x00), bodyLength = 64)
+    fun `font validator accepts valid sfnt with head magic and rejects forged or malformed fonts`() {
+        val valid = buildSyntheticFont(magic = byteArrayOf(0x00, 0x01, 0x00, 0x00), includeHeadMagic = true)
         val out = ByteArrayOutputStream()
         val result = FontValidator.validateAndCopy(ByteArrayInputStream(valid), out)
         assertTrue("Expected valid synthetic font, got $result", result is FontValidator.ValidationResult.Valid)
         assertEquals(valid.size.toLong(), out.toByteArray().size.toLong())
 
+        // Forged polyglot missing 0x5F0F3CF5 head table magic
+        val forged = buildSyntheticFont(magic = byteArrayOf(0x00, 0x01, 0x00, 0x00), includeHeadMagic = false)
+        assertTrue(
+            FontValidator.validateAndCopy(ByteArrayInputStream(forged), ByteArrayOutputStream())
+                is FontValidator.ValidationResult.Invalid
+        )
+
+        // Duplicate table tag
+        val dupTag = buildSyntheticFont(
+            magic = byteArrayOf(0x00, 0x01, 0x00, 0x00),
+            tables = listOf("head", "head", "hhea", "maxp", "name", "cmap"),
+            includeHeadMagic = true
+        )
+        assertTrue(
+            FontValidator.validateAndCopy(ByteArrayInputStream(dupTag), ByteArrayOutputStream())
+                is FontValidator.ValidationResult.Invalid
+        )
+
         // Invalid magic (HTML/ELF/text)
         assertTrue(
-            FontValidator.validateAndCopy(
-                ByteArrayInputStream("<html>not a font</html>".toByteArray()),
-                ByteArrayOutputStream()
-            ) is FontValidator.ValidationResult.Invalid
+            FontValidator.validateAndCopy(ByteArrayInputStream("<html>not a font</html>".toByteArray()), ByteArrayOutputStream())
+                is FontValidator.ValidationResult.Invalid
         )
 
-        // Truncated header
+        // Truncated header & body
         assertTrue(
-            FontValidator.validateAndCopy(
-                ByteArrayInputStream(byteArrayOf(0, 1, 0, 0)),
-                ByteArrayOutputStream()
-            ) is FontValidator.ValidationResult.Invalid
+            FontValidator.validateAndCopy(ByteArrayInputStream(byteArrayOf(0, 1, 0, 0)), ByteArrayOutputStream())
+                is FontValidator.ValidationResult.Invalid
         )
-
-        // Truncated body relative to table directory
         val truncated = valid.copyOf(valid.size - 10)
         assertTrue(
-            FontValidator.validateAndCopy(
-                ByteArrayInputStream(truncated),
-                ByteArrayOutputStream()
-            ) is FontValidator.ValidationResult.Invalid
+            FontValidator.validateAndCopy(ByteArrayInputStream(truncated), ByteArrayOutputStream())
+                is FontValidator.ValidationResult.Invalid
         )
 
         // Missing required table
         val missingTable = buildSyntheticFont(
             magic = byteArrayOf(0x00, 0x01, 0x00, 0x00),
-            tables = listOf("head", "hhea", "maxp", "name")
+            tables = listOf("head", "hhea", "maxp", "name"),
+            includeHeadMagic = true
         )
         assertTrue(
-            FontValidator.validateAndCopy(
-                ByteArrayInputStream(missingTable),
-                ByteArrayOutputStream()
-            ) is FontValidator.ValidationResult.Invalid
+            FontValidator.validateAndCopy(ByteArrayInputStream(missingTable), ByteArrayOutputStream())
+                is FontValidator.ValidationResult.Invalid
         )
 
-        // Extension check
+        // Undersized head table (< 54 bytes)
+        val shortHead = buildSyntheticFont(
+            magic = byteArrayOf(0x00, 0x01, 0x00, 0x00),
+            bodyLength = 32,
+            includeHeadMagic = true
+        )
+        assertTrue(
+            FontValidator.validateAndCopy(ByteArrayInputStream(shortHead), ByteArrayOutputStream())
+                is FontValidator.ValidationResult.Invalid
+        )
+
         assertTrue(FontValidator.hasValidExtension("Hack.ttf"))
         assertFalse(FontValidator.hasValidExtension("Hack.apk"))
         assertFalse(FontValidator.hasValidExtension("Hack.ttf.sh"))
     }
 
     @Test
-    fun `font validator rejects overlapping offset and overflow table records`() {
+    fun `font validator rejects overlapping offset table records`() {
         val tables = listOf("head", "hhea", "maxp", "name", "cmap")
         val numTables = tables.size
-        val buf = ByteBuffer.allocate(12 + numTables * 16 + 16)
+        val buf = ByteBuffer.allocate(12 + numTables * 16 + 64)
         buf.put(byteArrayOf(0x00, 0x01, 0x00, 0x00))
         buf.putShort(numTables.toShort())
         buf.putShort(0); buf.putShort(0); buf.putShort(0)
         for (tag in tables) {
             buf.put(tag.toByteArray(StandardCharsets.US_ASCII))
-            buf.putInt(0) // checksum
+            buf.putInt(0)
             buf.putInt(4) // overlaps SFNT header!
-            buf.putInt(8)
+            buf.putInt(54)
         }
-        val result = FontValidator.validateAndCopy(ByteArrayInputStream(buf.array()), ByteArrayOutputStream())
-        assertTrue(result is FontValidator.ValidationResult.Invalid)
+        assertTrue(
+            FontValidator.validateAndCopy(ByteArrayInputStream(buf.array()), ByteArrayOutputStream())
+                is FontValidator.ValidationResult.Invalid
+        )
     }
 
     @Test
-    fun `all bundled font assets pass font validator`() {
+    fun `all bundled font assets pass strict font validator`() {
         val fontsDir = File("src/main/assets/fonts")
         assertTrue("Expected fonts assets dir at ${fontsDir.absolutePath}", fontsDir.isDirectory)
         val files = fontsDir.listFiles { f -> f.isFile && f.name.endsWith(".ttf") }.orEmpty()
@@ -248,14 +285,12 @@ class SecurityValidatorsTest {
                 "Bundled font name failed validation: ${file.name}",
                 AssetPathValidator.isValidAssetFileName(file.name, ".ttf")
             )
-            val nullOut = ByteArrayOutputStream(1024)
             val result = file.inputStream().use { input ->
                 FontValidator.validateAndCopy(input, object : java.io.OutputStream() {
                     override fun write(b: Int) {}
                     override fun write(b: ByteArray, off: Int, len: Int) {}
                 })
             }
-            assertNotNull(nullOut)
             assertTrue("Bundled font failed validation: ${file.name} -> $result", result is FontValidator.ValidationResult.Valid)
         }
     }
@@ -263,7 +298,8 @@ class SecurityValidatorsTest {
     private fun buildSyntheticFont(
         magic: ByteArray,
         tables: List<String> = listOf("head", "hhea", "maxp", "name", "cmap"),
-        bodyLength: Int = 32
+        bodyLength: Int = 64,
+        includeHeadMagic: Boolean = true
     ): ByteArray {
         val numTables = tables.size
         val dirEnd = 12 + numTables * 16
@@ -276,6 +312,9 @@ class SecurityValidatorsTest {
             buf.putInt(0)
             buf.putInt(dirEnd)
             buf.putInt(bodyLength)
+        }
+        if (includeHeadMagic && bodyLength >= 16) {
+            buf.putInt(dirEnd + 12, 0x5F0F3CF5)
         }
         return buf.array()
     }

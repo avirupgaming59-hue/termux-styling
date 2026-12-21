@@ -2,14 +2,20 @@ package com.termux.styling
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Process
 import android.text.SpannableString
 import android.text.method.LinkMovementMethod
+import android.text.style.URLSpan
 import android.text.util.Linkify
 import android.util.AtomicFile
 import android.util.Log
+import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.TextView
@@ -20,6 +26,7 @@ import com.termux.styling.security.ThemeValidator
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -62,19 +69,25 @@ class TermuxStyleActivity : Activity() {
     private val colorAllowlist = HashSet<String>()
     private val fontAllowlist = HashSet<String>()
     private val isWriting = AtomicBoolean(false)
-    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "termux-style-io").apply { isDaemon = true }
+    }
     private var activeDialog: AlertDialog? = null
+    private var activeLicenseDialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // Incoming intent extras are intentionally ignored to keep the attack surface minimal.
-        // Avoid dim behind:
+        // Avoid dim behind and block touches obscured by overlay windows (tapjacking defense):
         window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        window.decorView.filterTouchesWhenObscured = true
         setContentView(R.layout.layout)
 
         val colorSpinner = findViewById<Button>(R.id.color_spinner)
         val fontSpinner = findViewById<Button>(R.id.font_spinner)
+        colorSpinner.filterTouchesWhenObscured = true
+        fontSpinner.filterTouchesWhenObscured = true
 
         val colorAdapter = ArrayAdapter<Selectable>(this, android.R.layout.simple_spinner_dropdown_item)
         val fontAdapter = ArrayAdapter<Selectable>(this, android.R.layout.simple_spinner_dropdown_item)
@@ -95,6 +108,8 @@ class TermuxStyleActivity : Activity() {
     }
 
     override fun onDestroy() {
+        activeLicenseDialog?.dismiss()
+        activeLicenseDialog = null
         activeDialog?.dismiss()
         activeDialog = null
         ioExecutor.shutdown()
@@ -114,14 +129,18 @@ class TermuxStyleActivity : Activity() {
             .create()
 
         dialog.setOnShowListener {
-            dialog.listView?.setOnItemLongClickListener { _, _, position, _ ->
-                if (position in 0 until adapter.count) {
-                    val selected = adapter.getItem(position)
-                    if (selected != null) {
-                        showLicense(selected, colors)
+            dialog.window?.decorView?.filterTouchesWhenObscured = true
+            dialog.listView?.let { listView ->
+                listView.filterTouchesWhenObscured = true
+                listView.setOnItemLongClickListener { _, _, position, _ ->
+                    if (position in 0 until adapter.count) {
+                        val selected = adapter.getItem(position)
+                        if (selected != null) {
+                            showLicense(selected, colors)
+                        }
                     }
+                    true
                 }
-                true
             }
         }
         dialog.setOnDismissListener {
@@ -191,18 +210,61 @@ class TermuxStyleActivity : Activity() {
         }
 
         if (isFinishing || isDestroyed) return
+        activeLicenseDialog?.dismiss()
 
-        val license = SpannableString(licenseText)
-        Linkify.addLinks(license, Linkify.WEB_URLS)
+        val license = sanitizeLicenseLinks(SpannableString(licenseText))
 
         val dialog = AlertDialog.Builder(this)
             .setTitle(currentSelectable.displayName)
             .setMessage(license)
             .setPositiveButton(android.R.string.ok, null)
-            .show()
+            .create()
 
-        (dialog.findViewById<android.view.View>(android.R.id.message) as? TextView)?.movementMethod =
-            LinkMovementMethod.getInstance()
+        dialog.setOnShowListener {
+            dialog.window?.decorView?.filterTouchesWhenObscured = true
+            (dialog.findViewById<View>(android.R.id.message) as? TextView)?.apply {
+                filterTouchesWhenObscured = true
+                movementMethod = LinkMovementMethod.getInstance()
+            }
+        }
+        dialog.setOnDismissListener {
+            if (activeLicenseDialog === dialog) activeLicenseDialog = null
+        }
+
+        activeLicenseDialog = dialog
+        dialog.show()
+    }
+
+    /**
+     * Converts license text links so only validated HTTPS domain links remain clickable,
+     * preventing insecure HTTP or unexpected URI scheme launches.
+     */
+    private fun sanitizeLicenseLinks(spannable: SpannableString): SpannableString {
+        Linkify.addLinks(spannable, Linkify.WEB_URLS)
+        val spans = spannable.getSpans(0, spannable.length, URLSpan::class.java)
+        for (span in spans) {
+            val start = spannable.getSpanStart(span)
+            val end = spannable.getSpanEnd(span)
+            val flags = spannable.getSpanFlags(span)
+            spannable.removeSpan(span)
+
+            if (AssetPathValidator.isSafeHttpsUrl(span.url)) {
+                val safeUrl = span.url
+                spannable.setSpan(object : URLSpan(safeUrl) {
+                    override fun onClick(widget: View) {
+                        if (!AssetPathValidator.isSafeHttpsUrl(safeUrl)) return
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))
+                            .addCategory(Intent.CATEGORY_BROWSABLE)
+                        try {
+                            widget.context.startActivity(intent)
+                        } catch (e: ActivityNotFoundException) {
+                            Log.w(TAG, "No browser available to open license URL")
+                        }
+                    }
+                }, start, end, flags)
+            }
+        }
+        return spannable
     }
 
     private fun copyFile(currentSelectable: Selectable?, colors: Boolean) {
@@ -249,6 +311,52 @@ class TermuxStyleActivity : Activity() {
         }
     }
 
+    /**
+     * Verifies Termux is installed, shares our Linux UID (sharedUserId), passes Android's
+     * signature match check, and matches signing certificate SHA-256 digests in constant time.
+     */
+    private fun verifyTermuxTrust(): Boolean {
+        val termuxInfo = packageManager.getPackageInfo(AssetPathValidator.TERMUX_PACKAGE, 0)
+        val termuxUid = termuxInfo.applicationInfo?.uid ?: return false
+        if (termuxUid != Process.myUid()) {
+            Log.w(TAG, "UID mismatch with ${AssetPathValidator.TERMUX_PACKAGE}")
+            return false
+        }
+        if (packageManager.checkSignatures(packageName, AssetPathValidator.TERMUX_PACKAGE)
+            != PackageManager.SIGNATURE_MATCH
+        ) {
+            Log.w(TAG, "Signature mismatch with ${AssetPathValidator.TERMUX_PACKAGE}")
+            return false
+        }
+
+        val myDigests = getSigningCertDigests(packageName)
+        val termuxDigests = getSigningCertDigests(AssetPathValidator.TERMUX_PACKAGE)
+        if (myDigests.isEmpty() || myDigests.size != termuxDigests.size) {
+            return false
+        }
+        return myDigests.all { mine ->
+            termuxDigests.any { theirs -> MessageDigest.isEqual(mine, theirs) }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getSigningCertDigests(pkg: String): List<ByteArray> {
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = packageManager.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+            val signingInfo = info.signingInfo ?: return emptyList()
+            if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory
+            }
+        } else {
+            packageManager.getPackageInfo(pkg, PackageManager.GET_SIGNATURES).signatures
+        } ?: return emptyList()
+
+        val md = MessageDigest.getInstance("SHA-256")
+        return signatures.map { sig -> md.digest(sig.toByteArray()) }
+    }
+
     private fun installStyleFile(
         assetsFolder: String,
         selectedFileName: String,
@@ -257,16 +365,16 @@ class TermuxStyleActivity : Activity() {
         colors: Boolean
     ) {
         val termuxContext = try {
-            // Confirm Termux is installed and shares our signing key before accessing its filesDir.
-            packageManager.getPackageInfo(AssetPathValidator.TERMUX_PACKAGE, 0)
-            if (packageManager.checkSignatures(packageName, AssetPathValidator.TERMUX_PACKAGE)
-                != PackageManager.SIGNATURE_MATCH
-            ) {
-                Log.w(TAG, "Signature mismatch with ${AssetPathValidator.TERMUX_PACKAGE}")
+            if (!verifyTermuxTrust()) {
                 showErrorToast(R.string.error_termux_signature_mismatch)
                 return
             }
-            createPackageContext(AssetPathValidator.TERMUX_PACKAGE, 0)
+            val ctx = createPackageContext(AssetPathValidator.TERMUX_PACKAGE, 0)
+            if (ctx.packageName != AssetPathValidator.TERMUX_PACKAGE) {
+                showErrorToast(R.string.error_termux_signature_mismatch)
+                return
+            }
+            ctx
         } catch (e: PackageManager.NameNotFoundException) {
             Log.w(TAG, "Termux package not found", e)
             showErrorToast(R.string.error_termux_not_found)
@@ -280,7 +388,9 @@ class TermuxStyleActivity : Activity() {
         val destination = AssetPathValidator.resolveSafeDestination(
             filesDir = termuxContext.filesDir,
             outputFileName = outputFile,
-            createTermuxDir = true
+            createTermuxDir = true,
+            rejectSymlinks = true,
+            symlinkChecker = ::isSymbolicLink
         )
 
         val safeDestination = when (destination) {
@@ -363,6 +473,23 @@ class TermuxStyleActivity : Activity() {
             }
             Log.w(TAG, "Failed to write $outputFile", e)
             showErrorToast(R.string.error_write_failed)
+        }
+    }
+
+    private fun isSymbolicLink(file: java.io.File): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                java.nio.file.Files.isSymbolicLink(file.toPath())
+            } else {
+                val stat = android.system.Os.lstat(file.path)
+                android.system.OsConstants.S_ISLNK(stat.st_mode)
+            }
+        } catch (e: android.system.ErrnoException) {
+            // Only ENOENT means the path does not exist yet; fail closed on other errors.
+            e.errno != android.system.OsConstants.ENOENT
+        } catch (e: Exception) {
+            // Fail closed on unexpected filesystem errors.
+            true
         }
     }
 
