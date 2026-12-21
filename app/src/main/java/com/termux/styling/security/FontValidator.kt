@@ -10,11 +10,15 @@ object FontValidator {
     const val MAX_FONT_BYTES = 20L * 1024L * 1024L // 20 MiB (largest bundled Nerd Font is ~9.4 MiB)
     const val MIN_TABLES = 1
     const val MAX_TABLES = 256
+    val SUPPORTED_EXTENSIONS: Set<String> = setOf(".ttf", ".otf")
+
     private const val OFFSET_TABLE_SIZE = 12
     private const val TABLE_RECORD_SIZE = 16
     private const val COPY_BUFFER_SIZE = 16 * 1024
-    private const val HEAD_MAGIC_OFFSET_IN_TABLE = 12L
-    private const val HEAD_MAGIC_LENGTH = 4
+    private const val HEAD_HEADER_LENGTH = 16 // majorVersion(2) + minorVersion(2) + fontRevision(4) + checksumAdj(4) + magicNumber(4)
+    private const val HEAD_MAGIC_OFFSET = 12
+    private const val EXPECTED_HEAD_MAJOR_VERSION = 1
+    private const val EXPECTED_HEAD_MINOR_VERSION = 0
     private const val EXPECTED_HEAD_MAGIC = 0x5F0F3CF5L
 
     // Supported SFNT magic headers (covers both TTF and OpenType CFF assets bundled with Termux:Styling).
@@ -36,23 +40,28 @@ object FontValidator {
         data class Invalid(val reason: String) : ValidationResult()
     }
 
+    private data class TableRange(val tag: String, val offset: Long, val end: Long)
+
     data class HeaderInfo(
         val format: String,
         val tableCount: Int,
         val directoryEnd: Long,
         val maxTableEnd: Long,
         val headTableOffset: Long,
-        val headerAndDirectoryBytes: ByteArray
+        val offsetHeaderBytes: ByteArray,
+        val directoryBytes: ByteArray
     )
 
     fun hasValidExtension(fileName: String?): Boolean {
         if (fileName.isNullOrBlank()) return false
-        return fileName.lowercase().endsWith(".ttf")
+        val lower = fileName.lowercase()
+        return SUPPORTED_EXTENSIONS.any { lower.endsWith(it) }
     }
 
     /**
      * Parses and validates the SFNT offset table and table directory in bounded memory.
-     * Rejects duplicate tags, invalid offsets, missing required tables, and undersized tables.
+     * Rejects duplicate tags, zero-length tables, unaligned offsets, overlapping table regions,
+     * overflow bounds, missing required tables, and undersized specification tables.
      */
     fun validateHeaderAndDirectory(input: InputStream): Result<HeaderInfo> {
         val offsetHeader = ByteArray(OFFSET_TABLE_SIZE)
@@ -80,6 +89,7 @@ object FontValidator {
         }
 
         val seenTables = HashSet<String>(numTables)
+        val ranges = ArrayList<TableRange>(numTables)
         var maxTableEnd = dirEnd
         var headTableOffset = -1L
 
@@ -99,8 +109,14 @@ object FontValidator {
             val offset = readUInt32(dirBytes, base + 8)
             val length = readUInt32(dirBytes, base + 12)
 
+            if (length == 0L) {
+                return Result.failure(IllegalArgumentException("Font table '$tag' has zero length"))
+            }
             if (offset < dirEnd) {
                 return Result.failure(IllegalArgumentException("Font table '$tag' overlaps directory header"))
+            }
+            if (offset % 4L != 0L) {
+                return Result.failure(IllegalArgumentException("Font table '$tag' offset is not 4-byte aligned"))
             }
             if (length > MAX_FONT_BYTES || offset > MAX_FONT_BYTES - length) {
                 return Result.failure(IllegalArgumentException("Font table '$tag' exceeds maximum allowed size"))
@@ -117,16 +133,25 @@ object FontValidator {
             if (end > maxTableEnd) {
                 maxTableEnd = end
             }
+            ranges.add(TableRange(tag, offset, end))
+        }
+
+        // Verify no two SFNT tables overlap each other.
+        ranges.sortBy { it.offset }
+        for (i in 1 until ranges.size) {
+            val prev = ranges[i - 1]
+            val curr = ranges[i]
+            if (prev.end > curr.offset) {
+                return Result.failure(
+                    IllegalArgumentException("Font tables '${prev.tag}' and '${curr.tag}' overlap")
+                )
+            }
         }
 
         val missing = MIN_TABLE_LENGTHS.keys - seenTables
         if (missing.isNotEmpty() || headTableOffset < 0L) {
             return Result.failure(IllegalArgumentException("Font is missing required SFNT tables"))
         }
-
-        val combined = ByteArray(OFFSET_TABLE_SIZE + dirSize)
-        System.arraycopy(offsetHeader, 0, combined, 0, OFFSET_TABLE_SIZE)
-        System.arraycopy(dirBytes, 0, combined, OFFSET_TABLE_SIZE, dirSize)
 
         return Result.success(
             HeaderInfo(
@@ -135,14 +160,16 @@ object FontValidator {
                 directoryEnd = dirEnd,
                 maxTableEnd = maxTableEnd,
                 headTableOffset = headTableOffset,
-                headerAndDirectoryBytes = combined
+                offsetHeaderBytes = offsetHeader,
+                directoryBytes = dirBytes
             )
         )
     }
 
     /**
-     * Validates the SFNT header, table directory, and `head` table magic number (0x5F0F3CF5)
-     * while streaming to [output] using a fixed 16 KiB buffer.
+     * Validates SFNT header, table directory (alignment, uniqueness, non-overlap), and `head`
+     * table version (1.0) + magic number (0x5F0F3CF5) while streaming with a 16 KiB buffer.
+     * Note: header/table validation lowers risk of malformed inputs but does not replace OS font parsing safety.
      */
     fun validateAndCopy(input: InputStream, output: OutputStream): ValidationResult {
         val headerResult = try {
@@ -155,12 +182,14 @@ object FontValidator {
             return ValidationResult.Invalid(error.message ?: "Invalid font file")
         }
 
-        output.write(header.headerAndDirectoryBytes)
-        var totalBytes = header.headerAndDirectoryBytes.size.toLong()
-        val headMagicStart = header.headTableOffset + HEAD_MAGIC_OFFSET_IN_TABLE
-        val headMagicEnd = headMagicStart + HEAD_MAGIC_LENGTH
-        val headMagicBytes = ByteArray(HEAD_MAGIC_LENGTH)
-        var capturedHeadMagic = 0
+        output.write(header.offsetHeaderBytes)
+        output.write(header.directoryBytes)
+        var totalBytes = (header.offsetHeaderBytes.size + header.directoryBytes.size).toLong()
+
+        val headStart = header.headTableOffset
+        val headEnd = headStart + HEAD_HEADER_LENGTH
+        val headHeaderBytes = ByteArray(HEAD_HEADER_LENGTH)
+        var capturedHeadBytes = 0
 
         val buffer = ByteArray(COPY_BUFFER_SIZE)
         while (true) {
@@ -172,15 +201,14 @@ object FontValidator {
                 return ValidationResult.Invalid("Font file exceeds maximum allowed size")
             }
 
-            // Capture the 4-byte SFNT `head` magic number as it streams past.
-            if (capturedHeadMagic < HEAD_MAGIC_LENGTH && chunkEnd > headMagicStart && chunkStart < headMagicEnd) {
-                val overlapStart = maxOf(chunkStart, headMagicStart)
-                val overlapEnd = minOf(chunkEnd, headMagicEnd)
+            if (capturedHeadBytes < HEAD_HEADER_LENGTH && chunkEnd > headStart && chunkStart < headEnd) {
+                val overlapStart = maxOf(chunkStart, headStart)
+                val overlapEnd = minOf(chunkEnd, headEnd)
                 val srcPos = (overlapStart - chunkStart).toInt()
-                val dstPos = (overlapStart - headMagicStart).toInt()
+                val dstPos = (overlapStart - headStart).toInt()
                 val count = (overlapEnd - overlapStart).toInt()
-                System.arraycopy(buffer, srcPos, headMagicBytes, dstPos, count)
-                capturedHeadMagic += count
+                System.arraycopy(buffer, srcPos, headHeaderBytes, dstPos, count)
+                capturedHeadBytes += count
             }
 
             output.write(buffer, 0, read)
@@ -190,10 +218,17 @@ object FontValidator {
         if (totalBytes < MIN_FONT_BYTES || totalBytes < header.maxTableEnd) {
             return ValidationResult.Invalid("Font file is truncated relative to its table directory")
         }
-        if (capturedHeadMagic != HEAD_MAGIC_LENGTH) {
-            return ValidationResult.Invalid("Font head table magic signature is missing")
+        if (capturedHeadBytes != HEAD_HEADER_LENGTH) {
+            return ValidationResult.Invalid("Font head table header is missing")
         }
-        val headMagic = readUInt32(headMagicBytes, 0)
+
+        val majorVersion = readUInt16(headHeaderBytes, 0)
+        val minorVersion = readUInt16(headHeaderBytes, 2)
+        if (majorVersion != EXPECTED_HEAD_MAJOR_VERSION || minorVersion != EXPECTED_HEAD_MINOR_VERSION) {
+            return ValidationResult.Invalid("Unsupported font head table version")
+        }
+
+        val headMagic = readUInt32(headHeaderBytes, HEAD_MAGIC_OFFSET)
         if (headMagic != EXPECTED_HEAD_MAGIC) {
             return ValidationResult.Invalid("Font head table magic signature is invalid")
         }

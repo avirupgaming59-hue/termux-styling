@@ -21,10 +21,12 @@ object AssetPathValidator {
     const val ACTION_RELOAD_STYLE = "com.termux.app.reload_style"
     const val MAX_ASSET_NAME_LENGTH = 128
     const val MAX_LICENSE_BYTES = 64 * 1024
+    const val MAX_URL_LENGTH = 2048
 
     private val SAFE_FILE_NAME_REGEX = Regex("^[\\p{L}\\p{N}._+-]+$")
     private val IPV4_LITERAL_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     private val DOMAIN_HOST_REGEX = Regex("^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$")
+    private val BLOCKED_HOST_SUFFIXES = listOf(".local", ".internal", ".lan", ".localhost")
     private val ALLOWED_OUTPUT_NAMES = setOf(OUTPUT_COLORS, OUTPUT_FONT)
     private val ALLOWED_FOLDERS = setOf(FOLDER_COLORS, FOLDER_FONTS)
 
@@ -45,48 +47,55 @@ object AssetPathValidator {
         fileName: String?,
         expectedExtension: String,
         allowlist: Set<String>? = null
+    ): Boolean = isValidAssetFileName(fileName, setOf(expectedExtension), allowlist)
+
+    fun isValidAssetFileName(
+        fileName: String?,
+        expectedExtensions: Set<String>,
+        allowlist: Set<String>? = null
     ): Boolean {
-        if (fileName.isNullOrBlank()) return false
+        if (fileName.isNullOrBlank() || expectedExtensions.isEmpty()) return false
         if (fileName.length > MAX_ASSET_NAME_LENGTH) return false
         if (fileName.contains('/') || fileName.contains('\\') || fileName.contains("..")) return false
         if (fileName.startsWith('.')) return false
         if (fileName.any { it == '\u0000' || it.code < 0x20 || it.code == 0x7F }) return false
         if (containsFormatOrBidiChar(fileName)) return false
         if (!SAFE_FILE_NAME_REGEX.matches(fileName)) return false
-        if (!fileName.endsWith(expectedExtension)) return false
+        val lower = fileName.lowercase()
+        if (expectedExtensions.none { ext -> lower.endsWith(ext.lowercase()) }) return false
         if (allowlist != null && fileName !in allowlist) return false
         return true
     }
 
     fun safeLicenseAssetPath(folder: String, assetFileName: String?): String? {
         if (!isAllowedFolder(folder)) return null
-        if (assetFileName.isNullOrBlank() || assetFileName.length > MAX_ASSET_NAME_LENGTH) return null
-        if (assetFileName.contains('/') || assetFileName.contains('\\') || assetFileName.contains("..")) return null
-        if (assetFileName.startsWith('.')) return null
-        if (assetFileName.any { it == '\u0000' || it.code < 0x20 || it.code == 0x7F }) return null
-        if (containsFormatOrBidiChar(assetFileName)) return null
-        if (!SAFE_FILE_NAME_REGEX.matches(assetFileName)) return null
+        val allowedExts = if (folder == FOLDER_COLORS) setOf(".properties") else FontValidator.SUPPORTED_EXTENSIONS
+        if (!isValidAssetFileName(assetFileName, allowedExts)) return null
+        val name = assetFileName ?: return null
 
-        val dotIndex = assetFileName.lastIndexOf('.')
-        val baseName = if (dotIndex > 0) assetFileName.substring(0, dotIndex) else assetFileName
+        val dotIndex = name.lastIndexOf('.')
+        val baseName = if (dotIndex > 0) name.substring(0, dotIndex) else name
         val licenseName = "$baseName.txt"
         if (!isValidAssetFileName(licenseName, ".txt")) return null
         return "$folder/$licenseName"
     }
 
     /**
-     * Allows only HTTPS URLs targeting valid domain names with no embedded credentials,
-     * IP literals, or unsafe schemes.
+     * Allows only HTTPS URLs targeting valid public domain names on default port 443,
+     * with no embedded credentials, whitespace/control chars, IP literals, or internal suffixes.
      */
     fun isSafeHttpsUrl(rawUrl: String?): Boolean {
-        if (rawUrl.isNullOrBlank() || rawUrl.length > 2048) return false
+        if (rawUrl.isNullOrBlank() || rawUrl.length > MAX_URL_LENGTH) return false
         if (containsFormatOrBidiChar(rawUrl)) return false
+        if (rawUrl.any { it <= ' ' || it.code == 0x7F }) return false
         return try {
-            val uri = URI(rawUrl.trim())
+            val uri = URI(rawUrl)
             if (!"https".equals(uri.scheme, ignoreCase = true)) return false
             if (!uri.rawUserInfo.isNullOrEmpty()) return false
-            val host = uri.host ?: return false
-            if (host.contains(':') || IPV4_LITERAL_REGEX.matches(host)) return false
+            if (uri.port != -1 && uri.port != 443) return false
+            val host = uri.host?.lowercase() ?: return false
+            if (host == "localhost" || host.contains(':') || IPV4_LITERAL_REGEX.matches(host)) return false
+            if (BLOCKED_HOST_SUFFIXES.any { host.endsWith(it) }) return false
             DOMAIN_HOST_REGEX.matches(host)
         } catch (e: URISyntaxException) {
             false
@@ -106,6 +115,9 @@ object AssetPathValidator {
     ): DestinationResult {
         if (outputFileName !in ALLOWED_OUTPUT_NAMES) {
             return DestinationResult.Unsafe("Unexpected output filename")
+        }
+        if (filesDir.path.isBlank()) {
+            return DestinationResult.Unsafe("Invalid base files directory")
         }
 
         return try {
@@ -183,6 +195,7 @@ object AssetPathValidator {
      * and unbounded allocations. Returns null if stream exceeds [maxBytes].
      */
     fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray? {
+        if (maxBytes < 0) return null
         val output = ByteArrayOutputStream(minOf(maxBytes, 8 * 1024))
         val buffer = ByteArray(4 * 1024)
         var total = 0

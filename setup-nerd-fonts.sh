@@ -5,7 +5,7 @@ getNerdFont() {
 	local font_name="${1}"
 	local font_file="${2}"
 
-	local tag="v3.0.2"
+	local tag="${NERD_FONTS_TAG:-v3.4.0}"
 	local font_filename_remote="$font_name"
 	if [ "$font_filename_remote" != "Go-Mono" ]; then
 	  font_filename_remote="${font_filename_remote//-/}"

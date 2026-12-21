@@ -1,4 +1,4 @@
-name: Check Nerd Fonts 
+name: Check Nerd Fonts
 
 on:
   push:
@@ -6,12 +6,17 @@ on:
   pull_request:
     branches: [ master ]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
-    - name: Downloads nerd fonts
-      run: ./setup-nerd-fonts.sh
+      - name: Downloads nerd fonts
+        run: ./setup-nerd-fonts.sh

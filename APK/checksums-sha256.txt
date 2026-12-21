@@ -1,1 +1,2 @@
-3d3d2115b3c86173c167b87fdc95b8d41814031733bb80977d0a26f1b0eb770f  Termux-Styling-Security-Hardened.apk
+d78f7af9b1034947ab15dbc58775270515f91311d9f1bcff11a996a650c5e8a2  APK/Termux-Styling-Community-Fixes.apk
+fcc71a23595dd529d20436014a0b358935baa429a8ab718bb66b5c49527ca4d9  APK/Termux-Styling-Security-Hardened.apk

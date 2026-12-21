@@ -11,5 +11,12 @@
     <string name="error_invalid_font">Font file failed validation.</string>
     <string name="error_unsafe_path">Refusing to write to an unsafe destination path.</string>
     <string name="error_write_failed">Unable to save the selected style file.</string>
+    <string name="error_permission_failed">Unable to enforce private file permissions.</string>
     <string name="error_operation_in_progress">Another style update is already in progress.</string>
+    <string name="import_custom_color">Import file…</string>
+    <string name="import_custom_font">Import file…</string>
+    <string name="style_imported_color">Imported custom color theme.</string>
+    <string name="style_imported_font">Imported custom font.</string>
+    <string name="error_import_unavailable">No file picker is available on this device.</string>
+    <string name="error_import_failed">Unable to read the selected file.</string>
 </resources>

@@ -1,16 +1,22 @@
-# Termux:Styling — Security-Hardened APK
+# Built APK Artifacts
 
-## Built APK on build server
-- `APK/Termux-Styling-Security-Hardened.apk` (`36,292,625` bytes, debug-signed with upstream `app/testkey_untrusted.jks`)
-- `app/build/outputs/apk/debug/termux-styling-app_v0.32.1+debug.apk` (same debug APK)
-- `app/build/outputs/apk/release/termux-styling-app_v0.32.1+release.apk` (unsigned R8-optimized release APK, `32M`)
+This directory holds verified debug APK builds generated locally in the workspace:
 
-## SHA-256
-`3d3d2115b3c86173c167b87fdc95b8d41814031733bb80977d0a26f1b0eb770f  Termux-Styling-Security-Hardened.apk`
+- `Termux-Styling-Community-Fixes.apk` — Latest build including Pass 1–3 security
+  hardening plus community issue fixes (color theme fixes/additions, active style
+  `✓` indicator, zero-permission SAF custom import, workflow retention/pinning,
+  and updated documentation).
+  - Size: `36,327,032` bytes
+  - SHA-256: `d78f7af9b1034947ab15dbc58775270515f91311d9f1bcff11a996a650c5e8a2`
+  - Signed with upstream debug keystore (`app/testkey_untrusted.jks`; compatible
+    only with GitHub Actions debug builds of `com.termux`, NOT F-Droid or Play
+    Store builds).
+- `Termux-Styling-Security-Hardened.apk` — Previous Pass 3 security-hardened build
+  (`36,299,097` bytes, SHA-256 `fcc71a23595dd529d20436014a0b358935baa429a8ab718bb66b5c49527ca4d9`).
+- `checksums-sha256.txt` — SHA-256 checksums for both APKs.
 
-## Why the APK may not show in AI Studio's web file explorer
-AI Studio's browser file explorer filters out `.apk` binaries and large (~35 MB) binary files, so only `README.md` and `checksums-sha256.txt` appear in the sidebar even though the APK file is built and saved on disk.
-
-## How to download or obtain the APK
-1. Open the AI Studio **Settings** menu and use the **Generate APK / AAB** option.
-2. Or export the project via **Settings -> Export / Download ZIP**, then build locally with `./gradlew assembleDebug` (or `./gradlew assembleRelease` signed with your own keystore) — or push to your GitHub fork and download the APK artifact produced by `.github/workflows/github_action_build.yml`.
+**Visibility note:** AI Studio's web file explorer filters out `.apk` files, and
+default `.gitignore` / export rules exclude `*.apk` from ZIP and GitHub exports.
+To retrieve a downloadable APK outside this environment, export the build via
+AI Studio Settings or run the GitHub Actions workflow (`github_action_build.yml`,
+which retains artifacts for 90 days).

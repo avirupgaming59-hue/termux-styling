@@ -5,6 +5,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 
 object ThemeValidator {
 
@@ -67,20 +68,31 @@ object ThemeValidator {
             return ValidationResult.Invalid("Theme file contains disallowed formatting or bidi characters")
         }
 
-        val lines = text.lineSequence().take(MAX_LINES + 1).toList()
-        if (lines.size > MAX_LINES) {
-            return ValidationResult.Invalid("Theme file exceeds maximum line count")
+        // Reject bare CR characters (only LF and CRLF line endings are accepted).
+        val normalized = text.replace("\r\n", "\n")
+        if (normalized.contains('\r')) {
+            return ValidationResult.Invalid("Theme file contains unsupported bare carriage returns")
         }
 
         val seenKeys = HashSet<String>()
+        var lineNumber = 0
         var entryCount = 0
-        for ((index, rawLine) in lines.withIndex()) {
-            val lineNumber = index + 1
+
+        for (rawLine in normalized.splitToSequence('\n')) {
+            lineNumber++
+            if (lineNumber > MAX_LINES) {
+                return ValidationResult.Invalid("Theme file exceeds maximum line count")
+            }
             if (rawLine.length > MAX_LINE_LENGTH) {
                 return ValidationResult.Invalid("Line $lineNumber exceeds maximum length")
             }
-            if (rawLine.any { it.code < 0x20 && it != '\t' && it != '\r' && it != '\n' || it.code == 0x7F }) {
-                return ValidationResult.Invalid("Line $lineNumber contains disallowed control characters")
+            if (rawLine.any { ch ->
+                    (ch.code < 0x20 && ch != '\t') ||
+                        ch.code == 0x7F ||
+                        (ch.isWhitespace() && ch != ' ' && ch != '\t')
+                }
+            ) {
+                return ValidationResult.Invalid("Line $lineNumber contains disallowed control or whitespace characters")
             }
 
             val line = rawLine.trim()
@@ -107,7 +119,7 @@ object ThemeValidator {
             if (!VALID_KEY_REGEX.matches(key)) {
                 return ValidationResult.Invalid("Line $lineNumber contains an unexpected theme key")
             }
-            if (!seenKeys.add(key)) {
+            if (!seenKeys.add(key.lowercase(Locale.ROOT))) {
                 return ValidationResult.Invalid("Line $lineNumber contains a duplicate theme key")
             }
             if (!VALID_COLOR_REGEX.matches(value)) {

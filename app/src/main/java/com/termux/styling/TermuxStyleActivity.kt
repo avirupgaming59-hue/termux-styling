@@ -4,16 +4,12 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.os.Process
 import android.text.SpannableString
 import android.text.method.LinkMovementMethod
 import android.text.style.URLSpan
 import android.text.util.Linkify
-import android.util.AtomicFile
 import android.util.Log
 import android.view.View
 import android.widget.ArrayAdapter
@@ -22,17 +18,16 @@ import android.widget.TextView
 import android.widget.Toast
 import com.termux.styling.security.AssetPathValidator
 import com.termux.styling.security.FontValidator
-import com.termux.styling.security.ThemeValidator
-import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 const val DEFAULT_FILENAME = "Default"
 private const val TAG = "termux"
+private const val REQ_IMPORT_COLOR = 1001
+private const val REQ_IMPORT_FONT = 1002
 
 fun capitalize(str: String): String {
     var lastWhitespace = true
@@ -50,7 +45,7 @@ fun capitalize(str: String): String {
 
 class TermuxStyleActivity : Activity() {
 
-    internal class Selectable(val fileName: String) {
+    internal class Selectable(val fileName: String, var isActive: Boolean = false) {
         val displayName: String
 
         init {
@@ -62,16 +57,19 @@ class TermuxStyleActivity : Activity() {
         }
 
         override fun toString(): String {
-            return displayName
+            return StyleMatcher.formatPickerLabel(displayName, isActive)
         }
     }
 
     private val colorAllowlist = HashSet<String>()
     private val fontAllowlist = HashSet<String>()
     private val isWriting = AtomicBoolean(false)
+    private val isDestroyedFlag = AtomicBoolean(false)
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "termux-style-io").apply { isDaemon = true }
     }
+    private var activeColorFile: String? = null
+    private var activeFontFile: String? = null
     private var activeDialog: AlertDialog? = null
     private var activeLicenseDialog: AlertDialog? = null
 
@@ -100,14 +98,17 @@ class TermuxStyleActivity : Activity() {
             showPickerDialog(fontAdapter, false)
         }
 
-        val colorList = loadValidatedAssetList(AssetPathValidator.FOLDER_COLORS, ".properties", colorAllowlist)
-        val fontList = loadValidatedAssetList(AssetPathValidator.FOLDER_FONTS, ".ttf", fontAllowlist)
+        val colorList = loadValidatedAssetList(AssetPathValidator.FOLDER_COLORS, setOf(".properties"), colorAllowlist)
+        val fontList = loadValidatedAssetList(AssetPathValidator.FOLDER_FONTS, FontValidator.SUPPORTED_EXTENSIONS, fontAllowlist)
 
         colorAdapter.addAll(colorList)
         fontAdapter.addAll(fontList)
+
+        refreshActiveStyleIndicators(colorAdapter, fontAdapter)
     }
 
     override fun onDestroy() {
+        isDestroyedFlag.set(true)
         activeLicenseDialog?.dismiss()
         activeLicenseDialog = null
         activeDialog?.dismiss()
@@ -116,20 +117,91 @@ class TermuxStyleActivity : Activity() {
         super.onDestroy()
     }
 
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val colors = when (requestCode) {
+            REQ_IMPORT_COLOR -> true
+            REQ_IMPORT_FONT -> false
+            else -> return
+        }
+        val uri: Uri = data?.data ?: return
+        if (uri.scheme != "content") {
+            showErrorToast(R.string.error_import_failed)
+            return
+        }
+        importCustomStyle(uri, colors)
+    }
+
+    private fun refreshActiveStyleIndicators(
+        colorAdapter: ArrayAdapter<Selectable>,
+        fontAdapter: ArrayAdapter<Selectable>
+    ) {
+        val appContext = applicationContext
+        val myPackageName = packageName
+        val colorNames = colorAllowlist.toList()
+        val fontNames = fontAllowlist.toList()
+
+        try {
+            ioExecutor.execute {
+                val matchedColor = StyleInstaller.detectActiveStyle(
+                    appContext = appContext,
+                    myPackageName = myPackageName,
+                    assetsFolder = AssetPathValidator.FOLDER_COLORS,
+                    candidateFiles = colorNames,
+                    colors = true
+                )
+                val matchedFont = StyleInstaller.detectActiveStyle(
+                    appContext = appContext,
+                    myPackageName = myPackageName,
+                    assetsFolder = AssetPathValidator.FOLDER_FONTS,
+                    candidateFiles = fontNames,
+                    colors = false
+                )
+                runOnUiThread {
+                    if (isActivityGone()) return@runOnUiThread
+                    activeColorFile = matchedColor
+                    activeFontFile = matchedFont
+                    applyActiveSelection(colorAdapter, matchedColor)
+                    applyActiveSelection(fontAdapter, matchedFont)
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            Log.w(TAG, "Skipped active style detection because executor is shutting down")
+        }
+    }
+
+    private fun applyActiveSelection(adapter: ArrayAdapter<Selectable>, activeFileName: String?) {
+        for (i in 0 until adapter.count) {
+            val item = adapter.getItem(i) ?: continue
+            item.isActive = (activeFileName != null && item.fileName == activeFileName)
+        }
+        adapter.notifyDataSetChanged()
+    }
+
     private fun showPickerDialog(adapter: ArrayAdapter<Selectable>, colors: Boolean) {
-        if (isFinishing || isDestroyed) return
+        if (isActivityGone()) return
         activeDialog?.dismiss()
 
+        val activeName = if (colors) activeColorFile else activeFontFile
+        applyActiveSelection(adapter, activeName)
+
+        val importLabel = if (colors) R.string.import_custom_color else R.string.import_custom_font
         val dialog = AlertDialog.Builder(this@TermuxStyleActivity)
             .setAdapter(adapter) { _, which ->
                 if (which in 0 until adapter.count) {
-                    copyFile(adapter.getItem(which), colors)
+                    copyFile(adapter, adapter.getItem(which), colors)
                 }
+            }
+            .setNeutralButton(importLabel) { _, _ ->
+                launchCustomImportPicker(colors)
             }
             .create()
 
         dialog.setOnShowListener {
             dialog.window?.decorView?.filterTouchesWhenObscured = true
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.filterTouchesWhenObscured = true
             dialog.listView?.let { listView ->
                 listView.filterTouchesWhenObscured = true
                 listView.setOnItemLongClickListener { _, _, position, _ ->
@@ -151,9 +223,74 @@ class TermuxStyleActivity : Activity() {
         dialog.show()
     }
 
+    @Suppress("DEPRECATION")
+    private fun launchCustomImportPicker(colors: Boolean) {
+        if (isActivityGone()) return
+        // Zero-permission Storage Access Framework picker (available since API 19).
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            if (!colors) {
+                putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    arrayOf("font/ttf", "font/otf", "application/x-font-ttf", "application/x-font-opentype", "application/octet-stream")
+                )
+            } else {
+                putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    arrayOf("text/plain", "text/x-java-properties", "application/octet-stream")
+                )
+            }
+        }
+        try {
+            startActivityForResult(intent, if (colors) REQ_IMPORT_COLOR else REQ_IMPORT_FONT)
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "No document picker available for custom style import", e)
+            showErrorToast(R.string.error_import_unavailable)
+        }
+    }
+
+    private fun importCustomStyle(uri: Uri, colors: Boolean) {
+        if (!isWriting.compareAndSet(false, true)) {
+            showErrorToast(R.string.error_operation_in_progress)
+            return
+        }
+
+        val appContext = applicationContext
+        val myPackageName = packageName
+        try {
+            ioExecutor.execute {
+                val outcome = try {
+                    StyleInstaller.installImportedStream(
+                        appContext = appContext,
+                        myPackageName = myPackageName,
+                        colors = colors,
+                        openSource = { appContext.contentResolver.openInputStream(uri) }
+                    )
+                } finally {
+                    isWriting.set(false)
+                }
+                runOnUiThread {
+                    if (isActivityGone()) return@runOnUiThread
+                    when (outcome) {
+                        is StyleInstaller.Outcome.Success -> {
+                            if (colors) activeColorFile = null else activeFontFile = null
+                            val msgRes = if (colors) R.string.style_imported_color else R.string.style_imported_font
+                            Toast.makeText(this, msgRes, Toast.LENGTH_SHORT).show()
+                        }
+                        is StyleInstaller.Outcome.Failure -> showErrorToast(outcome.messageResId)
+                    }
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            isWriting.set(false)
+            Log.w(TAG, "Skipped custom style import because executor is shutting down")
+        }
+    }
+
     private fun loadValidatedAssetList(
         folder: String,
-        extension: String,
+        extensions: Set<String>,
         allowlistOut: MutableSet<String>
     ): List<Selectable> {
         val items = ArrayList<Selectable>()
@@ -172,7 +309,7 @@ class TermuxStyleActivity : Activity() {
         }
 
         entries
-            .filter { AssetPathValidator.isValidAssetFileName(it, extension) }
+            .filter { AssetPathValidator.isValidAssetFileName(it, extensions) }
             .sorted()
             .forEach { fileName ->
                 allowlistOut.add(fileName)
@@ -183,14 +320,14 @@ class TermuxStyleActivity : Activity() {
     }
 
     private fun showLicense(currentSelectable: Selectable, colors: Boolean) {
-        if (isFinishing || isDestroyed) return
+        if (isActivityGone()) return
         if (currentSelectable.fileName == DEFAULT_FILENAME) return
 
         val assetsFolder = if (colors) AssetPathValidator.FOLDER_COLORS else AssetPathValidator.FOLDER_FONTS
         val allowlist = if (colors) colorAllowlist else fontAllowlist
-        val expectedExt = if (colors) ".properties" else ".ttf"
+        val expectedExts = if (colors) setOf(".properties") else FontValidator.SUPPORTED_EXTENSIONS
 
-        if (!AssetPathValidator.isValidAssetFileName(currentSelectable.fileName, expectedExt, allowlist)) {
+        if (!AssetPathValidator.isValidAssetFileName(currentSelectable.fileName, expectedExts, allowlist)) {
             return
         }
 
@@ -209,7 +346,7 @@ class TermuxStyleActivity : Activity() {
             return
         }
 
-        if (isFinishing || isDestroyed) return
+        if (isActivityGone()) return
         activeLicenseDialog?.dismiss()
 
         val license = sanitizeLicenseLinks(SpannableString(licenseText))
@@ -236,7 +373,7 @@ class TermuxStyleActivity : Activity() {
     }
 
     /**
-     * Converts license text links so only validated HTTPS domain links remain clickable,
+     * Converts license text links so only validated HTTPS domain links on port 443 remain clickable,
      * preventing insecure HTTP or unexpected URI scheme launches.
      */
     private fun sanitizeLicenseLinks(spannable: SpannableString): SpannableString {
@@ -267,21 +404,25 @@ class TermuxStyleActivity : Activity() {
         return spannable
     }
 
-    private fun copyFile(currentSelectable: Selectable?, colors: Boolean) {
+    private fun copyFile(
+        adapter: ArrayAdapter<Selectable>,
+        currentSelectable: Selectable?,
+        colors: Boolean
+    ) {
+        if (isActivityGone()) return
         if (currentSelectable == null) {
             showErrorToast(R.string.error_invalid_selection)
             return
         }
 
         val assetsFolder = if (colors) AssetPathValidator.FOLDER_COLORS else AssetPathValidator.FOLDER_FONTS
-        val expectedExt = if (colors) ".properties" else ".ttf"
+        val expectedExts = if (colors) setOf(".properties") else FontValidator.SUPPORTED_EXTENSIONS
         val allowlist = if (colors) colorAllowlist else fontAllowlist
-        val outputFile = if (colors) AssetPathValidator.OUTPUT_COLORS else AssetPathValidator.OUTPUT_FONT
         val selectedFileName = currentSelectable.fileName
         val isDefaultChoice = selectedFileName == DEFAULT_FILENAME
 
         if (!isDefaultChoice) {
-            if (!AssetPathValidator.isValidAssetFileName(selectedFileName, expectedExt, allowlist)) {
+            if (!AssetPathValidator.isValidAssetFileName(selectedFileName, expectedExts, allowlist)) {
                 showErrorToast(R.string.error_invalid_selection)
                 return
             }
@@ -296,206 +437,51 @@ class TermuxStyleActivity : Activity() {
             return
         }
 
-        ioExecutor.execute {
-            try {
-                installStyleFile(
-                    assetsFolder = assetsFolder,
-                    selectedFileName = selectedFileName,
-                    isDefaultChoice = isDefaultChoice,
-                    outputFile = outputFile,
-                    colors = colors
-                )
-            } finally {
-                isWriting.set(false)
-            }
-        }
-    }
-
-    /**
-     * Verifies Termux is installed, shares our Linux UID (sharedUserId), passes Android's
-     * signature match check, and matches signing certificate SHA-256 digests in constant time.
-     */
-    private fun verifyTermuxTrust(): Boolean {
-        val termuxInfo = packageManager.getPackageInfo(AssetPathValidator.TERMUX_PACKAGE, 0)
-        val termuxUid = termuxInfo.applicationInfo?.uid ?: return false
-        if (termuxUid != Process.myUid()) {
-            Log.w(TAG, "UID mismatch with ${AssetPathValidator.TERMUX_PACKAGE}")
-            return false
-        }
-        if (packageManager.checkSignatures(packageName, AssetPathValidator.TERMUX_PACKAGE)
-            != PackageManager.SIGNATURE_MATCH
-        ) {
-            Log.w(TAG, "Signature mismatch with ${AssetPathValidator.TERMUX_PACKAGE}")
-            return false
-        }
-
-        val myDigests = getSigningCertDigests(packageName)
-        val termuxDigests = getSigningCertDigests(AssetPathValidator.TERMUX_PACKAGE)
-        if (myDigests.isEmpty() || myDigests.size != termuxDigests.size) {
-            return false
-        }
-        return myDigests.all { mine ->
-            termuxDigests.any { theirs -> MessageDigest.isEqual(mine, theirs) }
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun getSigningCertDigests(pkg: String): List<ByteArray> {
-        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val info = packageManager.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
-            val signingInfo = info.signingInfo ?: return emptyList()
-            if (signingInfo.hasMultipleSigners()) {
-                signingInfo.apkContentsSigners
-            } else {
-                signingInfo.signingCertificateHistory
-            }
-        } else {
-            packageManager.getPackageInfo(pkg, PackageManager.GET_SIGNATURES).signatures
-        } ?: return emptyList()
-
-        val md = MessageDigest.getInstance("SHA-256")
-        return signatures.map { sig -> md.digest(sig.toByteArray()) }
-    }
-
-    private fun installStyleFile(
-        assetsFolder: String,
-        selectedFileName: String,
-        isDefaultChoice: Boolean,
-        outputFile: String,
-        colors: Boolean
-    ) {
-        val termuxContext = try {
-            if (!verifyTermuxTrust()) {
-                showErrorToast(R.string.error_termux_signature_mismatch)
-                return
-            }
-            val ctx = createPackageContext(AssetPathValidator.TERMUX_PACKAGE, 0)
-            if (ctx.packageName != AssetPathValidator.TERMUX_PACKAGE) {
-                showErrorToast(R.string.error_termux_signature_mismatch)
-                return
-            }
-            ctx
-        } catch (e: PackageManager.NameNotFoundException) {
-            Log.w(TAG, "Termux package not found", e)
-            showErrorToast(R.string.error_termux_not_found)
-            return
-        } catch (e: SecurityException) {
-            Log.w(TAG, "Security error accessing Termux package context", e)
-            showErrorToast(R.string.error_termux_signature_mismatch)
-            return
-        }
-
-        val destination = AssetPathValidator.resolveSafeDestination(
-            filesDir = termuxContext.filesDir,
-            outputFileName = outputFile,
-            createTermuxDir = true,
-            rejectSymlinks = true,
-            symlinkChecker = ::isSymbolicLink
-        )
-
-        val safeDestination = when (destination) {
-            is AssetPathValidator.DestinationResult.Safe -> destination
-            is AssetPathValidator.DestinationResult.Unsafe -> {
-                Log.w(TAG, "Blocked unsafe write destination for $outputFile: ${destination.reason}")
-                showErrorToast(R.string.error_unsafe_path)
-                return
-            }
-        }
-
-        // Enforce owner-only permissions on the verified ~/.termux directory.
-        safeDestination.termuxDir.setReadable(true, true)
-        safeDestination.termuxDir.setWritable(true, true)
-        safeDestination.termuxDir.setExecutable(true, true)
-
-        val validatedColorBytes: ByteArray? = if (colors && !isDefaultChoice) {
-            val result = try {
-                assets.open("$assetsFolder/$selectedFileName").use { input ->
-                    ThemeValidator.validateStream(input)
-                }
-            } catch (e: IOException) {
-                Log.w(TAG, "Failed to read theme asset $selectedFileName", e)
-                showErrorToast(R.string.error_invalid_theme)
-                return
-            }
-            when (result) {
-                is ThemeValidator.ValidationResult.Valid -> result.bytes
-                is ThemeValidator.ValidationResult.Invalid -> {
-                    Log.w(TAG, "Rejected theme asset $selectedFileName: ${result.reason}")
-                    showErrorToast(R.string.error_invalid_theme)
-                    return
-                }
-            }
-        } else {
-            null
-        }
-
-        val atomicFile = AtomicFile(safeDestination.destinationFile)
-        var out: FileOutputStream? = null
+        val appContext = applicationContext
+        val myPackageName = packageName
         try {
-            val stream = atomicFile.startWrite()
-            out = stream
-            if (isDefaultChoice) {
-                if (colors) {
-                    val comment = "# Using default color theme.".toByteArray(StandardCharsets.UTF_8)
-                    stream.write(comment)
+            ioExecutor.execute {
+                val outcome = try {
+                    StyleInstaller.installBundledAsset(
+                        appContext = appContext,
+                        myPackageName = myPackageName,
+                        assetsFolder = assetsFolder,
+                        selectedFileName = selectedFileName,
+                        isDefaultChoice = isDefaultChoice,
+                        colors = colors
+                    )
+                } finally {
+                    isWriting.set(false)
                 }
-                // Default font intentionally leaves an empty font.ttf marker file.
-            } else if (colors) {
-                stream.write(validatedColorBytes ?: throw IOException("Missing validated theme bytes"))
-            } else {
-                val fontResult = assets.open("$assetsFolder/$selectedFileName").use { input ->
-                    FontValidator.validateAndCopy(input, stream)
-                }
-                if (fontResult is FontValidator.ValidationResult.Invalid) {
-                    Log.w(TAG, "Rejected font asset $selectedFileName: ${fontResult.reason}")
-                    atomicFile.failWrite(stream)
-                    out = null
-                    showErrorToast(R.string.error_invalid_font)
-                    return
+                runOnUiThread {
+                    if (isActivityGone()) return@runOnUiThread
+                    when (outcome) {
+                        is StyleInstaller.Outcome.Success -> {
+                            if (colors) {
+                                activeColorFile = selectedFileName
+                            } else {
+                                activeFontFile = selectedFileName
+                            }
+                            applyActiveSelection(adapter, selectedFileName)
+                        }
+                        is StyleInstaller.Outcome.Failure -> showErrorToast(outcome.messageResId)
+                    }
                 }
             }
-            atomicFile.finishWrite(stream)
-            out = null
-
-            // Restrict written style files to the shared Termux UID.
-            safeDestination.destinationFile.setReadable(true, true)
-            safeDestination.destinationFile.setWritable(true, true)
-
-            // Scope reload broadcast explicitly to the official Termux package.
-            val actionReload = AssetPathValidator.ACTION_RELOAD_STYLE
-            val executeIntent = Intent(actionReload)
-                .setPackage(AssetPathValidator.TERMUX_PACKAGE)
-                .putExtra(actionReload, if (colors) "colors" else "font")
-            sendBroadcast(executeIntent)
-        } catch (e: Exception) {
-            if (out != null) {
-                atomicFile.failWrite(out)
-            }
-            Log.w(TAG, "Failed to write $outputFile", e)
-            showErrorToast(R.string.error_write_failed)
+        } catch (e: RejectedExecutionException) {
+            isWriting.set(false)
+            Log.w(TAG, "Skipped style update because executor is shutting down")
         }
     }
 
-    private fun isSymbolicLink(file: java.io.File): Boolean {
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                java.nio.file.Files.isSymbolicLink(file.toPath())
-            } else {
-                val stat = android.system.Os.lstat(file.path)
-                android.system.OsConstants.S_ISLNK(stat.st_mode)
-            }
-        } catch (e: android.system.ErrnoException) {
-            // Only ENOENT means the path does not exist yet; fail closed on other errors.
-            e.errno != android.system.OsConstants.ENOENT
-        } catch (e: Exception) {
-            // Fail closed on unexpected filesystem errors.
-            true
-        }
+    private fun isActivityGone(): Boolean {
+        return isDestroyedFlag.get() || isFinishing || isDestroyed
     }
 
     private fun showErrorToast(messageResId: Int) {
+        if (isDestroyedFlag.get()) return
         runOnUiThread {
-            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (isActivityGone()) return@runOnUiThread
             val message = getString(R.string.writing_failed) + getString(messageResId)
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         }
