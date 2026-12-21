@@ -4,4 +4,12 @@
     <string name="color_prompt">Choose color</string>
     <string name="font_prompt">Choose font</string>
     <string name="writing_failed">Failed to install file:\n\n</string>
+    <string name="error_termux_not_found">Termux is not installed.</string>
+    <string name="error_termux_signature_mismatch">Signature mismatch with the installed Termux app.</string>
+    <string name="error_invalid_selection">Selected file is invalid or unavailable.</string>
+    <string name="error_invalid_theme">Color theme failed validation.</string>
+    <string name="error_invalid_font">Font file failed validation.</string>
+    <string name="error_unsafe_path">Refusing to write to an unsafe destination path.</string>
+    <string name="error_write_failed">Unable to save the selected style file.</string>
+    <string name="error_operation_in_progress">Another style update is already in progress.</string>
 </resources>

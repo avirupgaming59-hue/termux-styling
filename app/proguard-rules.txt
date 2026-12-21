@@ -1,0 +1,7 @@
+# ProGuard / R8 rules for Termux:Styling release builds.
+# Keeps the single entry-point activity referenced by AndroidManifest.xml
+# and preserves basic line numbers for crash diagnostics.
+
+-keepattributes SourceFile,LineNumberTable
+-keep public class com.termux.styling.TermuxStyleActivity
+-dontwarn kotlin.annotation.**

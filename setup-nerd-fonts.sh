@@ -14,9 +14,28 @@ getNerdFont() {
 	local url="https://github.com/ryanoasis/nerd-fonts/raw/${tag}/patched-fonts/${font_filename_remote}/${font_file}"
 
 	local local_file="app/src/main/assets/fonts/${font_name}.ttf"
+	local tmp_file
+	tmp_file="$(mktemp)"
 	# Report which font is being downloaded, and keep a running count.
 	echo "Fetching ${url} ... [$(( ++font_counter ))/${#fonts[@]}]"
-	curl -fLo "${local_file}" "${url}"
+	if ! curl --proto '=https' --tlsv1.2 -fSLo "${tmp_file}" "${url}"; then
+		rm -f "${tmp_file}"
+		return 1
+	fi
+
+	# Validate SFNT header magic (TTF: 00010000, OTF: OTTO, Apple TTF: true, Type1: typ1).
+	local magic
+	magic="$(od -An -tx1 -N4 "${tmp_file}" | tr -d ' \n')"
+	case "${magic}" in
+		00010000|4f54544f|74727565|74797031)
+			mv "${tmp_file}" "${local_file}"
+			;;
+		*)
+			echo "ERROR: Downloaded file for ${font_name} failed SFNT header check (magic=${magic})" >&2
+			rm -f "${tmp_file}"
+			return 1
+			;;
+	esac
 }
 
 declare -A fonts=( # [font-name]='path/to/file.ttf'
